@@ -121,6 +121,7 @@ aside{display:flex;flex-direction:column;gap:16px}
 #waitLobby h2{font-size:clamp(28px,4vw,44px)}
 #scores li.off .nm::after{content:" · offline";color:var(--soft);font-weight:400;font-size:13px}
 .err{color:#ffb3bb}
+#mute{display:inline-flex;align-items:center;gap:6px}#mute .off{display:none}#mute[aria-pressed=true] .off{display:inline}#mute[aria-pressed=true] .on{display:none}
 footer{text-align:center;color:var(--soft);font-size:13px;padding:0 16px 24px}
 footer a{color:var(--soft)}
 </style>
@@ -131,7 +132,8 @@ footer a{color:var(--soft)}
     <svg width="40" height="40" viewBox="0 0 64 64" aria-hidden="true"><rect x="10" y="40" width="44" height="16" rx="5" fill="#ffc93c"/><path d="M16 42a16 16 0 0 1 32 0z" fill="#ff4d5e"/><ellipse cx="26" cy="32" rx="4" ry="2.5" fill="#fff8" transform="rotate(-25 26 32)"/></svg>
     <h1>Brain Buzz</h1>
   </div>
-  <span id="status" class="chip">Not connected</span>
+  <div class="row"><span id="status" class="chip">Not connected</span>
+  <button id="mute" class="ghost sm" type="button" aria-pressed="false" title="Sound on/off"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path class="on" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="off" d="M17 9l5 6M22 9l-5 6"/></svg><span id="muteTxt">Sound on</span></button></div>
 </header>
 
 <main id="main">
@@ -661,12 +663,106 @@ function act(type, data) {
 }
 function buzz() {
   if (!G || G.phase !== 'open' || !inR(me) || G.tried.includes(me)) return;
-  beep(); $('buzz').disabled = true; $('qstatus').textContent = 'Buzzed!';
+  SFX.play('buzz'); $('buzz').disabled = true; $('qstatus').textContent = 'Buzzed!';
   act('buzz', { n: G.n });
 }
 function pickTile(t) { if (isHost()) openTile(t); else if (G.control === me) act('pick', { k: G.k, tile: t }) }
-let ac;
-function beep() { try { ac = ac || new AudioContext(); const o = ac.createOscillator(), g = ac.createGain(); o.type = 'square'; o.frequency.value = 520; g.gain.setValueAtTime(.08, ac.currentTime); g.gain.exponentialRampToValueAtTime(.001, ac.currentTime + .25); o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + .25) } catch {} }
+/* ---------- sound effects (synthesised with Web Audio, no files) ---------- */
+const SFX = (() => {
+  let ctx = null, out = null, muted = store.get('bb-mute') === '1';
+  const init = () => {
+    if (ctx) { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); return ctx }
+    try {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const comp = ctx.createDynamicsCompressor(); out = ctx.createGain(); out.gain.value = .55;
+      out.connect(comp).connect(ctx.destination);
+    } catch { ctx = null }
+    return ctx;
+  };
+  // browsers only allow sound after a tap or key press
+  for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, init, { capture: true, passive: true });
+  const ok = () => !muted && init() && ctx.state === 'running';
+  // one note: frequency (or [from, to] slide), start offset, length, wave, volume
+  const tone = (f, at, dur, type = 'sine', vol = .3, opt = {}) => {
+    const t = ctx.currentTime + at, o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type;
+    if (Array.isArray(f)) { o.frequency.setValueAtTime(f[0], t); o.frequency.exponentialRampToValueAtTime(f[1], t + dur) } else o.frequency.setValueAtTime(f, t);
+    if (opt.vib) { const l = ctx.createOscillator(), lg = ctx.createGain(); l.frequency.value = opt.vib; lg.gain.value = (Array.isArray(f) ? f[1] : f) * .03; l.connect(lg).connect(o.frequency); l.start(t + dur * .3); l.stop(t + dur) }
+    if (opt.detune) o.detune.value = opt.detune;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + (opt.attack || .01));
+    g.gain.setValueAtTime(vol, t + Math.max(opt.attack || .01, dur - (opt.release || .08)));
+    g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    let node = o;
+    if (opt.lp) { const f2 = ctx.createBiquadFilter(); f2.type = 'lowpass'; f2.frequency.value = opt.lp; node.connect(f2); node = f2 }
+    node.connect(g).connect(out); o.start(t); o.stop(t + dur + .02);
+  };
+  // filtered noise: whooshes, claps, crowd
+  let nbuf = null;
+  const noise = (at, dur, vol = .2, type = 'bandpass', f0 = 800, f1 = f0, q = 1) => {
+    if (!nbuf) { nbuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate); const d = nbuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1 }
+    const t = ctx.currentTime + at, s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = nbuf; s.loop = true; f.type = type; f.Q.value = q;
+    f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + dur * .2); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    s.connect(f).connect(g).connect(out); s.start(t, Math.random()); s.stop(t + dur + .02);
+  };
+  const N = { C4: 261.6, D4: 293.7, E4: 329.6, F4: 349.2, G4: 392, A4: 440, B4: 493.9, C5: 523.3, D5: 587.3, E5: 659.3, F5: 698.5, G5: 784, A5: 880, B5: 987.8, C6: 1046.5, E6: 1318.5, G6: 1568 };
+  const play = {
+    // your own buzz: a fat game-show buzzer
+    buzz() { tone(155, 0, .45, 'sawtooth', .22, { lp: 1400 }); tone(158, 0, .45, 'square', .14, { lp: 1200, detune: 8 }); noise(0, .08, .25, 'highpass', 2000) },
+    // someone else got there first
+    otherBuzz() { tone(N.A5, 0, .12, 'square', .12); tone(N.E6, .09, .22, 'square', .12) },
+    // a tile opens: whoosh then a bright chime
+    reveal() { noise(0, .35, .22, 'bandpass', 300, 3000, 2); tone(N.E5, .22, .3, 'triangle', .22); tone(N.B5, .22, .45, 'sine', .14); tone(N.E6, .3, .5, 'sine', .08) },
+    // right answer: rising arpeggio + sparkle + a few claps
+    correct() {
+      [N.C5, N.E5, N.G5, N.C6].forEach((f, i) => tone(f, i * .08, i === 3 ? .5 : .14, 'square', .13, { lp: 3500 }));
+      [N.E6, N.G6, N.E6, N.G6].forEach((f, i) => tone(f, .34 + i * .05, .12, 'sine', .07));
+      for (let i = 0; i < 8; i++) noise(.35 + Math.random() * .6, .06, .18, 'bandpass', 1500 + Math.random() * 1500, 1200, 1.5);
+    },
+    // wrong answer: sad trombone
+    wrong() { [N.G4 / 1.0, 370, N.F4, 330].forEach((f, i) => tone(i === 3 ? [f, f * .94] : f, i * .3, i === 3 ? .9 : .32, 'sawtooth', .16, { lp: 900, attack: .04, vib: i === 3 ? 6 : 0 })) },
+    // time ran out with nobody right
+    timeUp() { tone([220, 196], 0, .9, 'sawtooth', .14, { lp: 700 }); tone([330, 294], 0, .9, 'sawtooth', .1, { lp: 700 }); noise(0, .5, .1, 'lowpass', 400, 200) },
+    // countdown ticks, higher in the last three seconds
+    tick(s) { tone(s <= 3 ? 1400 : 1000, 0, .05, 'square', s <= 3 ? .12 : .07); if (s === 1) tone(1400, .12, .05, 'square', .12) },
+    // a player joins
+    join() { tone([500, 1200], 0, .12, 'sine', .2); tone(1600, .1, .08, 'sine', .1) },
+    // the host starts the game
+    start() { [N.G4, N.C5, N.E5, N.G5, N.E5, N.G5].forEach((f, i) => tone(f, i * .1, i === 5 ? .5 : .12, 'square', .12, { lp: 3000 })); noise(0, .6, .08, 'bandpass', 500, 4000) },
+    // pick screen comes back
+    board() { noise(0, .25, .12, 'bandpass', 2500, 400, 2) },
+    // winner: fanfare chords and a cheering crowd
+    victory() {
+      const seq = [[N.C5, N.E5, N.G5, .14], [N.C5, N.E5, N.G5, .14], [N.C5, N.E5, N.G5, .14], [N.C5, N.F5, N.A5, .45], [N.D5, N.G5, N.B5, .45], [N.E5, N.G5, N.C6, 1.1]];
+      let t = 0; seq.forEach(([a, b, c, d]) => { [a, b, c].forEach(f => tone(f, t, d, 'square', .08, { lp: 3500 })); tone(a / 2, t, d, 'triangle', .14); t += d + .03 });
+      for (let i = 0; i < 40; i++) noise(.6 + Math.random() * 2, .05 + Math.random() * .05, .12, 'bandpass', 1000 + Math.random() * 2500, 900, 1.2);
+      noise(.6, 2.4, .1, 'bandpass', 1200, 900, .7);
+    }
+  };
+  return {
+    play(name, arg) { try { if (ok()) { play[name](arg); window.BB_SFX_LOG?.push(name) } } catch (e) { window.BB_SFX_LOG?.push('ERR ' + name + ' ' + e.message) } },
+    get muted() { return muted },
+    toggle() { muted = !muted; store.set('bb-mute', muted ? '1' : '0'); if (!muted) { init(); setTimeout(() => this.play('join'), 50) } return muted }
+  };
+})();
+
+// Turn changes in the shared game state into sounds, the same way on every screen.
+let heard = null;
+function soundFor(g) {
+  if (!g) { heard = null; return }
+  const p = heard; heard = { v: g.v, sid: g.sid, phase: g.phase, n: g.n, cur: g.cur, last: JSON.stringify(g.last), roster: g.roster.length };
+  if (!p || p.sid !== g.sid || p.v === g.v) return;            // first look at a room: stay quiet
+  const last = JSON.stringify(g.last);
+  if (g.roster.length > p.roster && (g.phase === 'lobby' || isHost())) SFX.play('join');
+  if (g.phase === 'over' && p.phase !== 'over') return SFX.play('victory');
+  if (p.phase === 'lobby' && g.phase === 'board') return SFX.play('start');
+  if (g.phase === 'open' && (p.phase === 'board' || g.cur !== p.cur)) return SFX.play('reveal');
+  if (g.phase === 'answering' && p.phase !== 'answering') { if (g.buzzer !== me) SFX.play('otherBuzz'); return }
+  if (g.last && last !== p.last) return SFX.play(g.last.ok ? 'correct' : 'wrong');
+  if (g.phase === 'reveal' && p.phase === 'open') return SFX.play('timeUp');
+  if (g.phase === 'board' && p.phase === 'reveal') return SFX.play('board');
+}
 
 /* ---------- rendering ---------- */
 function drawQr() {
@@ -678,6 +774,7 @@ function drawQr() {
   }
 }
 function render() {
+  soundFor(role === 'home' ? null : G);
   if (isHost()) net = okCount() ? 'live' : 'Connecting to the game servers…';
   const s = $('status');
   s.className = 'chip' + (net === 'live' ? ' live' : '');
@@ -803,13 +900,15 @@ const C = 301.6;
   if (G && (G.phase === 'open' || G.phase === 'answering') && !$('qcard').hidden) {
     const left = Math.max(0, DUR - (performance.now() - tStart)), s = Math.ceil(left / 1000);
     $('ring').style.strokeDashoffset = (C * (1 - left / DUR)).toFixed(1);
-    if ($('secs').textContent !== String(s)) $('secs').textContent = s;
+    if ($('secs').textContent !== String(s)) { $('secs').textContent = s; if (s <= 5 && s > 0 && left < DUR - 500) SFX.play('tick', s) }
     $('timer').classList.toggle('low', s <= 5);
   }
   requestAnimationFrame(tick);
 })();
 
 /* ---------- events ---------- */
+const showMute = () => { $('mute').setAttribute('aria-pressed', SFX.muted); $('muteTxt').textContent = SFX.muted ? 'Sound off' : 'Sound on' };
+$('mute').addEventListener('click', () => { SFX.toggle(); showMute() }); showMute();
 function hostAction(a) {
   if (a === 'leave' || a === 'close') return leaveGame();
   if (!isHost()) return;

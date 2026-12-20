@@ -7,6 +7,7 @@ A live quiz-board trivia game for up to 20 players. No sign-up and no server to 
 - The first player to buzz answers, with a 20-second timer to buzz and 20 seconds to answer
 - Answers are checked automatically and allow small typos. The host can overrule.
 - A wrong answer costs the points and reopens the buzzer for everyone else. The player who answers correctly picks the next tile.
+- Sound effects on every screen: a game-show buzzer, a whoosh when a tile opens, a ding when someone else buzzes in, a fanfare with applause for right answers, a sad trombone for wrong ones, countdown ticks and a horn at time's up, and a victory fanfare with a cheering crowd. The **Sound on/off** button in the top corner mutes them on that device. On iPhone and iPad, sound also needs the silent switch off.
 
 ## How to play
 
