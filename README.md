@@ -18,9 +18,9 @@ If a player reloads or loses their connection, they can rejoin with the same cod
 
 ## How it works
 
-`index.html` is the whole game. Devices connect directly to the host's browser over WebRTC using [PeerJS](https://peerjs.com). PeerJS's free public servers are used only to help devices find each other, or to relay traffic when a network blocks direct connections. Nothing is stored on a server.
+`index.html` is the whole game. The host's browser runs the game. Every device sends small messages over secure WebSockets (MQTT) through free public message servers (EMQX, HiveMQ and Mosquitto). The host connects to all three at once, so one being down doesn't stop the game. Players connect the same way any website would, so mobile data and strict Wi-Fi don't block them.
 
-Some very strict school or office networks block WebRTC. If one player can't connect, they can try mobile data instead.
+The public servers are open, so nicknames and answers pass through them in the clear. Don't type anything private.
 
 ## Hosting
 

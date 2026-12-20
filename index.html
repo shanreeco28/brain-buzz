@@ -226,9 +226,9 @@ footer a{color:var(--soft)}
     </div>
   </aside>
 </main>
-<footer>Brain Buzz · players connect straight to the host’s device; nothing is stored on a server.</footer>
+<footer>Brain Buzz · game messages pass through free public servers, so don’t type anything private.</footer>
 
-<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.16.1/dist/mqtt.min.js"></script>
 <script src="https://unpkg.com/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 {
@@ -431,17 +431,14 @@ const store = { get(k) { try { return localStorage.getItem(k) } catch { return n
 const toast = msg => { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.append(t); setTimeout(() => t.remove(), 2600) };
 const CODECH = 'ABCDEFGHJKMNPQRSTUVWXYZ';
 const newCode = () => Array.from({ length: 5 }, () => CODECH[Math.floor(Math.random() * CODECH.length)]).join('');
-const PREFIX = 'brainbuzz-v1-';
-const PEER_OPTS = window.BB_PEER_OPTS || {};
 const baseUrl = () => location.href.split('#')[0];
 const inviteUrl = () => baseUrl() + '#' + code;
 
 /* ---------- state ---------- */
 let role = 'home';                 // home | host | player
-let peer = null, hostConn = null, code = '', myName = '';
+let code = '', myName = '';
 let me = store.get('bb-pid'); if (!me) { me = rid(); store.set('bb-pid', me) }
 let G = null;                      // game state (host is the authority)
-const conns = new Map();           // host: connection -> player id
 let net = '';                      // connection status text
 let notice = '';                   // player notice (kicked, full)
 let stopRetry = false, retryT = null;
@@ -468,8 +465,8 @@ const fresh = () => { const used = []; return { sid: rid(), v: 0, phase: 'lobby'
 /* ---------- host engine ---------- */
 function commit(g) {
   g.v = (G?.v || 0) + 1; G = g;
-  store.set('bb-host', JSON.stringify({ code, G, ts: Date.now() }));
-  for (const c of conns.keys()) if (c.open) { try { c.send({ t: 'state', g: G }) } catch {} }
+  store.set('bb-host', JSON.stringify({ code, G, keys, ts: Date.now() }));
+  if (isHost()) clients.forEach(c => { if (c.connected) pubState(c) });
   armHost(); render();
 }
 function armHost() {
@@ -516,104 +513,121 @@ const E = {   // player actions as received by the host (id comes from the conne
   pick(d) { if (!isHost() || G.phase !== 'board' || d.k !== G.k || d.id !== G.control) return; openTile(+d.tile) }
 };
 
-/* ---------- host networking ---------- */
+/* ---------- networking ----------
+   Everything travels as small JSON messages over secure WebSockets (MQTT) through free public
+   brokers, so no device has to accept a direct connection. The host connects to every broker in
+   BROKERS and mirrors the game on each; a player uses whichever broker reaches the room first.
+   Topics: <room>/state (retained game state from the host), <room>/in (player -> host),
+   <room>/to/<player id> (host -> one player). */
+const BROKERS = window.BB_BROKERS || ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+const T = s => 'brainbuzz-v2/' + code + '/' + s;
+const enc = o => JSON.stringify(o);
+const dec = p => { try { return JSON.parse(typeof p === 'string' ? p : new TextDecoder().decode(p)) } catch { return null } };
+const libOk = () => typeof mqtt === 'object' && typeof mqtt.connect === 'function';
+const mk = (url, extra) => mqtt.connect(url, { clientId: 'bb_' + rid(), clean: true, connectTimeout: 8000, reconnectPeriod: 3000, keepalive: 30, ...extra });
+let myKey = store.get('bb-key'); if (!myKey) { myKey = rid() + rid(); store.set('bb-key', myKey) }
+let clients = [];                  // host: one per broker; player: the one in use
+let keys = {}, cids = {};          // host: player id -> secret key / latest connection id
+let cid = '';                      // player: this connection's id
+const closeAll = () => { clients.forEach(c => { try { c.end(true) } catch {} }); clients = [] };
+
+/* host side */
+function pubState(c) { try { c.publish(T('state'), enc({ g: G }), { qos: 1, retain: true }) } catch {} }
+function toPlayer(pid, m) { clients.forEach(c => { if (c.connected) try { c.publish(T('to/' + pid), enc({ t: 'msg', m }), { qos: 1 }) } catch {} }) }
+function hostNetState() { const n = clients.filter(c => c.connected).length; net = n ? 'live' : 'Connecting to the game servers…'; render() }
+function hostNet() {
+  closeAll(); net = 'Opening room…'; render();
+  clients = BROKERS.map(url => {
+    const c = mk(url);
+    c.on('connect', () => { c.subscribe(T('in'), { qos: 1 }); pubState(c); hostNetState() });
+    c.on('message', (t, p) => { if (t === T('in')) onHostData(dec(p)) });
+    c.on('offline', hostNetState); c.on('close', hostNetState); c.on('error', () => {});
+    return c;
+  });
+}
 function setOnline(pid, on) {
   const r = G?.roster.find(x => x.id === pid); if (!r || r.on === on) return;
   const g = cl(G); g.roster.find(x => x.id === pid).on = on; commit(g);
 }
-function onHostData(conn, d) {
-  if (!d || typeof d !== 'object' || !G) return;
+function onHostData(d) {
+  if (!isHost() || !d || typeof d !== 'object' || !G) return;
+  const pid = String(d.pid || '').slice(0, 40), key = String(d.key || '');
+  if (!pid || !key) return;
+  if (keys[pid] && keys[pid] !== key) return;          // not really this player
   if (d.t === 'hello') {
-    const pid = String(d.pid || '').slice(0, 40), nm = clean(d.name);
-    if (!pid || !nm) return;
-    if ((G.kicked || []).includes(pid)) { try { conn.send({ t: 'msg', m: 'kicked' }) } catch {} return }
+    const nm = clean(d.name); if (!nm) return;
+    if ((G.kicked || []).includes(pid)) return toPlayer(pid, 'kicked');
     const g = cl(G); let r = g.roster.find(x => x.id === pid);
     if (!r) {
-      if (g.roster.length >= MAXP) { try { conn.send({ t: 'msg', m: 'full' }) } catch {} return }
+      if (g.roster.length >= MAXP) return toPlayer(pid, 'full');
       r = { id: pid, name: nm, score: 0 }; g.roster.push(r);
     }
-    r.name = nm; r.on = true; conns.set(conn, pid); commit(g); return;
+    keys[pid] = key; cids[pid] = d.cid; r.name = nm; r.on = true; commit(g); return;
   }
-  const pid = conns.get(conn); if (!pid) return;
+  if (keys[pid] !== key) return;
   if (d.t === 'buzz') E.buzz({ id: pid, n: d.n });
   else if (d.t === 'ans') E.ans({ id: pid, n: d.n, text: String(d.text || '').slice(0, 80) });
   else if (d.t === 'pick') E.pick({ id: pid, k: d.k, tile: d.tile });
-  else if (d.t === 'leave') { conns.delete(conn); const g = cl(G); g.roster = g.roster.filter(r => r.id !== pid); commit(g) }
-}
-function openHostPeer(tries) {
-  net = tries ? 'Reopening room ' + code + '…' : 'Opening room…'; render();
-  try { peer?.destroy() } catch {}
-  const p = peer = new Peer(PREFIX + code, PEER_OPTS);
-  p.on('open', () => { if (p !== peer) return; net = 'live'; render() });
-  p.on('connection', conn => {
-    conn.on('data', d => onHostData(conn, d));
-    conn.on('close', () => { const pid = conns.get(conn); conns.delete(conn); if (pid && ![...conns.values()].includes(pid)) setOnline(pid, false) });
-    conn.on('error', () => {});
-  });
-  p.on('disconnected', () => { if (p !== peer || p.destroyed) return; net = 'Reconnecting…'; render(); setTimeout(() => { try { if (!p.destroyed) p.reconnect() } catch {} }, 1500) });
-  p.on('error', e => {
-    if (p !== peer) return;
-    if (e.type === 'unavailable-id') {
-      // after a reload the old room id can take a few seconds to free up
-      if (tries < 8) setTimeout(() => openHostPeer(tries + 1), 3000);
-      else { code = newCode(); commit(cl(G)); openHostPeer(0) }
-    } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
-      net = 'Connection problem — retrying…'; setTimeout(() => { if (p === peer) openHostPeer(tries + 1) }, 4000);
-    } else if (e.type === 'browser-incompatible') net = 'This browser can’t host. Try Chrome, Edge, Firefox or Safari.';
-    render();
-  });
+  else if (d.t === 'bye') { if (d.cid === cids[pid]) setOnline(pid, false) }
+  else if (d.t === 'leave') { const g = cl(G); g.roster = g.roster.filter(r => r.id !== pid); commit(g) }
 }
 function startHost(saved) {
   stopRetry = true; role = 'host';
-  code = saved?.code || newCode(); G = saved?.G || fresh();
+  code = saved?.code || newCode(); G = saved?.G || fresh(); keys = saved?.keys || {}; cids = {};
   G.roster.forEach(r => { if (r.id !== me) r.on = false });
-  location.hash = code; commit(cl(G)); openHostPeer(0); drawQr();
+  location.hash = code; commit(cl(G)); hostNet(); drawQr();
 }
 
-/* ---------- player networking ---------- */
+/* player side */
 function startJoin(c, name) {
   code = c; myName = name; role = 'player'; notice = ''; stopRetry = false; G = null;
   store.set('bb-join', JSON.stringify({ code, name })); location.hash = code;
-  try { peer?.destroy() } catch {}
-  const p = peer = new Peer(PEER_OPTS);
-  net = 'Connecting…'; render();
-  p.on('open', () => { if (p === peer) dial() });
-  p.on('disconnected', () => { if (p !== peer || p.destroyed) return; setTimeout(() => { try { if (!p.destroyed) p.reconnect() } catch {} }, 1500) });
-  p.on('error', e => {
-    if (p !== peer) return;
-    if (e.type === 'peer-unavailable') net = 'No game with code ' + code + ' right now — retrying…';
-    else if (e.type === 'browser-incompatible') { net = 'This browser can’t connect. Try Chrome, Edge, Firefox or Safari.'; stopRetry = true }
-    else net = 'Connection problem — retrying…';
-    render(); retry();
-  });
+  tryBroker(0);
 }
-function retry() { clearTimeout(retryT); if (stopRetry) return; retryT = setTimeout(() => { if (role === 'player' && !stopRetry && peer && !peer.destroyed && peer.open) dial() }, 3000) }
-function dial() {
-  try { hostConn?.close() } catch {}
-  const c = hostConn = peer.connect(PREFIX + code, { reliable: true });
-  const watchdog = setTimeout(() => { if (c === hostConn && !c.open) { net = 'Still trying to reach the host…'; render(); retry() } }, 10000);
-  c.on('open', () => { clearTimeout(watchdog); if (c !== hostConn) return; net = 'live'; c.send({ t: 'hello', pid: me, name: myName }); render() });
-  c.on('data', d => {
-    if (c !== hostConn || !d || typeof d !== 'object') return;
-    if (d.t === 'state' && d.g && Array.isArray(d.g.tiles) && Array.isArray(d.g.roster)) { G = d.g; render() }
-    else if (d.t === 'msg') { notice = d.m === 'full' ? 'Sorry, the room is full (20 players).' : d.m === 'kicked' ? 'The host removed you from this game.' : ''; if (d.m === 'kicked') { stopRetry = true; G = null } render() }
+function hello(c) { try { c.publish(T('in'), enc({ t: 'hello', pid: me, key: myKey, cid, name: myName }), { qos: 1 }) } catch {} }
+function tryBroker(i) {
+  closeAll(); clearTimeout(retryT);
+  if (role !== 'player' || stopRetry) return;
+  const lap = Math.floor(i / BROKERS.length);
+  net = lap ? 'No game found with code ' + code + ' yet — still looking…' : 'Looking for room ' + code + '…'; render();
+  cid = rid();
+  const c = mk(BROKERS[i % BROKERS.length], { will: { topic: T('in'), payload: enc({ t: 'bye', pid: me, key: myKey, cid }), qos: 0, retain: false } });
+  clients = [c];
+  let found = false;
+  retryT = setTimeout(() => { if (!found && clients[0] === c) tryBroker(i + 1) }, 7000);
+  c.on('connect', () => { c.subscribe([T('state'), T('to/' + me)], { qos: 1 }); if (found) hello(c) });
+  c.on('message', (t, p) => {
+    if (clients[0] !== c) return;
+    if (t === T('state')) {
+      if (!p || !p.length) { if (found) { notice = 'The host closed this room.'; stopRetry = true; G = null; closeAll(); render() } return }
+      const d = dec(p); if (!d || !d.g || !Array.isArray(d.g.tiles) || !Array.isArray(d.g.roster)) return;
+      if (!found) { found = true; clearTimeout(retryT); hello(c) }
+      if (!G || d.g.sid !== G.sid || d.g.v >= G.v) G = d.g;
+      net = 'live'; render();
+    } else if (t === T('to/' + me)) {
+      const d = dec(p); if (!d || d.t !== 'msg') return;
+      notice = d.m === 'full' ? 'Sorry, the room is full (20 players).' : d.m === 'kicked' ? 'The host removed you from this game.' : '';
+      if (d.m === 'kicked') { stopRetry = true; G = null; closeAll() }
+      render();
+    }
   });
-  c.on('close', () => { clearTimeout(watchdog); if (c !== hostConn || role !== 'player') return; net = 'Lost the host — reconnecting…'; render(); retry() });
+  c.on('offline', () => { if (found && clients[0] === c) { net = 'Reconnecting…'; render() } });
   c.on('error', () => {});
 }
 function leaveGame() {
-  if (role === 'player') { try { hostConn?.open && hostConn.send({ t: 'leave' }) } catch {} }
-  if (role === 'host') store.del('bb-host');
+  if (role === 'player') { const c = clients[0]; try { c?.connected && c.publish(T('in'), enc({ t: 'leave', pid: me, key: myKey }), { qos: 1 }) } catch {} }
+  if (role === 'host') { store.del('bb-host'); clients.forEach(c => { try { c.connected && c.publish(T('state'), '', { qos: 1, retain: true }) } catch {} }) }
   stopRetry = true; clearTimeout(retryT); clearTimeout(hostTimer); clearTimeout(revealTimer);
-  setTimeout(() => { try { peer?.destroy() } catch {} peer = null }, 300);
-  role = 'home'; G = null; conns.clear(); net = ''; history.replaceState(null, '', baseUrl()); render();
+  const old = clients; clients = []; setTimeout(() => old.forEach(c => { try { c.end() } catch {} }), 500);
+  role = 'home'; G = null; net = ''; history.replaceState(null, '', baseUrl()); render();
 }
 
 /* ---------- player actions ---------- */
 function act(type, data) {
   if (isHost()) return E[type]({ ...data, id: me });
-  if (hostConn?.open) { try { hostConn.send({ t: type, ...data }) } catch {} }
-  else toast('Not connected to the host');
+  const c = clients[0];
+  if (c?.connected) { try { c.publish(T('in'), enc({ t: type, pid: me, key: myKey, ...data }), { qos: 1 }) } catch {} }
+  else toast('Not connected — reconnecting…');
 }
 function buzz() {
   if (!G || G.phase !== 'open' || !inR(me) || G.tried.includes(me)) return;
@@ -782,7 +796,7 @@ document.addEventListener('click', e => {
   else if (b.dataset.adj && isHost()) { const g = cl(G), p = g.roster.find(r => r.id === b.dataset.id); if (p) { p.score += +b.dataset.adj; commit(g) } }
   else if (b.dataset.kick && isHost()) {
     const id = b.dataset.kick, g = cl(G); g.roster = g.roster.filter(r => r.id !== id); g.kicked = [...(g.kicked || []), id];
-    for (const [c, pid] of conns) if (pid === id) { try { c.send({ t: 'msg', m: 'kicked' }) } catch {} conns.delete(c); setTimeout(() => { try { c.close() } catch {} }, 300) }
+    toPlayer(id, 'kicked'); delete keys[id];
     commit(g);
   }
 });
@@ -790,14 +804,14 @@ $('startBtn').addEventListener('click', () => hostAction('start'));
 $('copyBtn').addEventListener('click', async () => { try { await navigator.clipboard.writeText(inviteUrl()); toast('Invite link copied') } catch { toast(inviteUrl()) } });
 $('buzz').addEventListener('click', buzz);
 $('ansForm').addEventListener('submit', e => { e.preventDefault(); if (G?.phase === 'answering' && G.buzzer === me) { act('ans', { n: G.n, text: $('ans').value.slice(0, 80) }); $('ansForm').hidden = true; $('qstatus').textContent = 'Checking…' } });
-$('hostForm').addEventListener('submit', e => { e.preventDefault(); if (typeof Peer !== 'function') return void ($('homeMsg').textContent = 'Couldn’t load the connection library. Check your internet connection and reload.'); startHost(null) });
-$('resumeBtn').addEventListener('click', () => { let s = null; try { s = JSON.parse(store.get('bb-host') || 'null') } catch {} if (s && typeof Peer === 'function') startHost(s) });
+$('hostForm').addEventListener('submit', e => { e.preventDefault(); if (!libOk()) return void ($('homeMsg').textContent = 'Couldn’t load the connection library. Check your internet connection and reload.'); startHost(null) });
+$('resumeBtn').addEventListener('click', () => { let s = null; try { s = JSON.parse(store.get('bb-host') || 'null') } catch {} if (s && libOk()) startHost(s) });
 $('joinForm').addEventListener('submit', e => {
   e.preventDefault();
   const c = $('joinCode').value.toUpperCase().replace(/[^A-Z]/g, ''), n = clean($('nick').value);
   if (c.length !== 5) { $('homeMsg').textContent = 'Enter the 5-letter room code shown on the host’s screen.'; return $('joinCode').focus() }
   if (!n) { $('homeMsg').textContent = 'Pick a nickname.'; return $('nick').focus() }
-  if (typeof Peer !== 'function') { $('homeMsg').textContent = 'Couldn’t load the connection library. Check your internet connection and reload.'; return }
+  if (!libOk()) { $('homeMsg').textContent = 'Couldn’t load the connection library. Check your internet connection and reload.'; return }
   $('homeMsg').textContent = ''; startJoin(c, n);
 });
 $('playForm').addEventListener('submit', e => {
