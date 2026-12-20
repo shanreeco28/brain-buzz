@@ -1,0 +1,27 @@
+# Brain Buzz
+
+A live quiz-board trivia game for up to 20 players. No sign-up and no server to run.
+
+- Three categories (Math, Science, Arts), with five tiles each worth 50, 100, 150, 200 and 250 points, from easy to hard
+- 120 questions in total. New boards don't repeat a question until that tile's pool runs out.
+- The first player to buzz answers, with a 20-second timer to buzz and 20 seconds to answer
+- Answers are checked automatically and allow small typos. The host can overrule.
+- A wrong answer costs the points and reopens the buzzer for everyone else. The player who answers correctly picks the next tile.
+
+## How to play
+
+1. **Host:** open the game and click **Create room**. Put the screen where everyone can see it, such as a TV or a shared screen on a video call, and keep the tab open. It runs the game.
+2. **Players:** scan the QR code, or open the link and type the 5-letter room code and a nickname.
+3. The host clicks **Start game**. The host can also play from the same device by entering a nickname under **Play too?**
+
+If a player reloads or loses their connection, they can rejoin with the same code and keep their score. If the host reloads, **Resume room** brings the game back.
+
+## How it works
+
+`index.html` is the whole game. Devices connect directly to the host's browser over WebRTC using [PeerJS](https://peerjs.com). PeerJS's free public servers are used only to help devices find each other, or to relay traffic when a network blocks direct connections. Nothing is stored on a server.
+
+Some very strict school or office networks block WebRTC. If one player can't connect, they can try mobile data instead.
+
+## Hosting
+
+The page is static and works on any static host. This repository serves it with GitHub Pages (Settings → Pages → Deploy from branch → `main` / root).
