@@ -18,7 +18,7 @@ If a player reloads or loses their connection, they can rejoin with the same cod
 
 ## How it works
 
-`index.html` is the whole game. The host's browser runs the game. Every device sends small messages over secure WebSockets (MQTT) through free public message servers (EMQX, HiveMQ and Mosquitto). The host connects to all three at once, so one being down doesn't stop the game. Players connect the same way any website would, so mobile data and strict Wi-Fi don't block them.
+`index.html` is the whole game. The host's browser runs the game. Every device sends small messages over secure WebSockets (MQTT) through free public message servers (EMQX, Shiftr, HiveMQ and Mosquitto; Shiftr uses the standard web port 443). The host connects to all of them, and players try them all at once and keep whichever has the room, so one server being down or blocked doesn't stop the game. Both screens show which servers they can reach (✓ / ✗). Players connect the same way any website would, so mobile data and strict Wi-Fi don't block them.
 
 The public servers are open, so nicknames and answers pass through them in the clear. Don't type anything private.
 

@@ -184,6 +184,7 @@ footer a{color:var(--soft)}
     <div id="waitLobby" hidden>
       <h2 id="waitTitle">You’re in!</h2>
       <p class="muted" id="waitText">Waiting for the host to start the game.</p>
+      <p class="muted" id="srvWait"></p>
     </div>
 
     <div id="board" hidden></div>
@@ -206,6 +207,7 @@ footer a{color:var(--soft)}
   <aside id="side" hidden>
     <div class="card" id="roomCard" hidden>
       <h2>Room <span id="roomState"></span></h2>
+      <p class="muted" id="srvHost" style="margin:0 0 8px"></p>
       <div class="code" id="sideCode" style="font-size:40px"></div>
       <p class="joinUrl" id="sideUrl"></p>
       <div class="row"><button class="sm" id="copyBtn" type="button">Copy invite link</button></div>
@@ -516,32 +518,45 @@ const E = {   // player actions as received by the host (id comes from the conne
 /* ---------- networking ----------
    Everything travels as small JSON messages over secure WebSockets (MQTT) through free public
    brokers, so no device has to accept a direct connection. The host connects to every broker in
-   BROKERS and mirrors the game on each; a player uses whichever broker reaches the room first.
-   Topics: <room>/state (retained game state from the host), <room>/in (player -> host),
-   <room>/to/<player id> (host -> one player). */
-const BROKERS = window.BB_BROKERS || ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+   BROKERS and mirrors the room on each; a player connects to all of them at once and keeps the
+   first one that has the room. Topics: <room>/state (retained game state from the host),
+   <room>/in (player -> host), <room>/to/<player id> (host -> one player). */
+const BROKERS = (window.BB_BROKERS || [
+  { name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
+  { name: 'Shiftr', url: 'wss://public.cloud.shiftr.io', opts: { username: 'public', password: 'public' } },
+  { name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
+  { name: 'Mosquitto', url: 'wss://test.mosquitto.org:8081/mqtt' }
+]).map((b, i) => typeof b === 'string' ? { name: 'Server ' + (i + 1), url: b } : b);
 const T = s => 'brainbuzz-v2/' + code + '/' + s;
 const enc = o => JSON.stringify(o);
 const dec = p => { try { return JSON.parse(typeof p === 'string' ? p : new TextDecoder().decode(p)) } catch { return null } };
 const libOk = () => typeof mqtt === 'object' && typeof mqtt.connect === 'function';
-const mk = (url, extra) => mqtt.connect(url, { clientId: 'bb_' + rid(), clean: true, connectTimeout: 8000, reconnectPeriod: 3000, keepalive: 30, ...extra });
+const mk = (b, extra) => mqtt.connect(b.url, { clientId: 'bb_' + rid(), clean: true, connectTimeout: 15000, reconnectPeriod: 3000, keepalive: 30, ...(b.opts || {}), ...extra });
 let myKey = store.get('bb-key'); if (!myKey) { myKey = rid() + rid(); store.set('bb-key', myKey) }
-let clients = [];                  // host: one per broker; player: the one in use
+let clients = [];                  // host: one per broker; player: one per broker until the room is found
+let srv = [];                      // per-broker status: wait | ok | fail
+let active = null, lostT = null;   // player: the connection that has the room
 let keys = {}, cids = {};          // host: player id -> secret key / latest connection id
-let cid = '';                      // player: this connection's id
-const closeAll = () => { clients.forEach(c => { try { c.end(true) } catch {} }); clients = [] };
+let cid = '';                      // player: this visit's connection id
+const closeAll = () => { clients.forEach(c => { try { c.end(true) } catch {} }); clients = []; active = null };
+const srvLine = () => 'Game servers: ' + BROKERS.map((b, i) => b.name + ' ' + (srv[i] === 'ok' ? '✓' : srv[i] === 'fail' ? '✗' : '…')).join(' · ');
+const okCount = () => srv.filter(s => s === 'ok').length;
+function watch(c, i, onUp) {
+  srv[i] = 'wait';
+  c.on('connect', () => { srv[i] = 'ok'; onUp(); render() });
+  c.on('close', () => { if (!c.connected && clients.includes(c)) { srv[i] = 'fail'; render() } });
+  c.on('error', () => {});
+}
 
 /* host side */
 function pubState(c) { try { c.publish(T('state'), enc({ g: G }), { qos: 1, retain: true }) } catch {} }
 function toPlayer(pid, m) { clients.forEach(c => { if (c.connected) try { c.publish(T('to/' + pid), enc({ t: 'msg', m }), { qos: 1 }) } catch {} }) }
-function hostNetState() { const n = clients.filter(c => c.connected).length; net = n ? 'live' : 'Connecting to the game servers…'; render() }
 function hostNet() {
-  closeAll(); net = 'Opening room…'; render();
-  clients = BROKERS.map(url => {
-    const c = mk(url);
-    c.on('connect', () => { c.subscribe(T('in'), { qos: 1 }); pubState(c); hostNetState() });
+  closeAll(); srv = BROKERS.map(() => 'wait');
+  clients = BROKERS.map((b, i) => {
+    const c = mk(b);
+    watch(c, i, () => { c.subscribe(T('in'), { qos: 1 }); pubState(c) });
     c.on('message', (t, p) => { if (t === T('in')) onHostData(dec(p)) });
-    c.on('offline', hostNetState); c.on('close', hostNetState); c.on('error', () => {});
     return c;
   });
 }
@@ -582,51 +597,66 @@ function startHost(saved) {
 function startJoin(c, name) {
   code = c; myName = name; role = 'player'; notice = ''; stopRetry = false; G = null;
   store.set('bb-join', JSON.stringify({ code, name })); location.hash = code;
-  tryBroker(0);
+  search();
 }
 function hello(c) { try { c.publish(T('in'), enc({ t: 'hello', pid: me, key: myKey, cid, name: myName }), { qos: 1 }) } catch {} }
-function tryBroker(i) {
-  closeAll(); clearTimeout(retryT);
+function search() {
+  closeAll(); clearTimeout(retryT); clearTimeout(lostT);
   if (role !== 'player' || stopRetry) return;
-  const lap = Math.floor(i / BROKERS.length);
-  net = lap ? 'No game found with code ' + code + ' yet — still looking…' : 'Looking for room ' + code + '…'; render();
-  cid = rid();
-  const c = mk(BROKERS[i % BROKERS.length], { will: { topic: T('in'), payload: enc({ t: 'bye', pid: me, key: myKey, cid }), qos: 0, retain: false } });
-  clients = [c];
-  let found = false;
-  retryT = setTimeout(() => { if (!found && clients[0] === c) tryBroker(i + 1) }, 7000);
-  c.on('connect', () => { c.subscribe([T('state'), T('to/' + me)], { qos: 1 }); if (found) hello(c) });
-  c.on('message', (t, p) => {
-    if (clients[0] !== c) return;
-    if (t === T('state')) {
-      if (!p || !p.length) { if (found) { notice = 'The host closed this room.'; stopRetry = true; G = null; closeAll(); render() } return }
-      const d = dec(p); if (!d || !d.g || !Array.isArray(d.g.tiles) || !Array.isArray(d.g.roster)) return;
-      if (!found) { found = true; clearTimeout(retryT); hello(c) }
-      if (!G || d.g.sid !== G.sid || d.g.v >= G.v) G = d.g;
-      net = 'live'; render();
-    } else if (t === T('to/' + me)) {
-      const d = dec(p); if (!d || d.t !== 'msg') return;
-      notice = d.m === 'full' ? 'Sorry, the room is full (20 players).' : d.m === 'kicked' ? 'The host removed you from this game.' : '';
-      if (d.m === 'kicked') { stopRetry = true; G = null; closeAll() }
-      render();
-    }
+  cid = rid(); srv = BROKERS.map(() => 'wait');
+  net = 'Looking for room ' + code + '…'; render();
+  clients = BROKERS.map((b, i) => {
+    const c = mk(b, { will: { topic: T('in'), payload: enc({ t: 'bye', pid: me, key: myKey, cid }), qos: 0, retain: false } });
+    watch(c, i, () => { c.subscribe([T('state'), T('to/' + me)], { qos: 1 }); if (c === active) { hello(c); clearTimeout(lostT) } });
+    c.on('message', (t, p) => onPlayerMsg(c, t, p));
+    c.on('close', () => {
+      if (c !== active || role !== 'player') return;
+      net = 'Reconnecting…'; render();
+      clearTimeout(lostT); lostT = setTimeout(() => { if (c === active && !c.connected) search() }, 15000);
+    });
+    return c;
   });
-  c.on('offline', () => { if (found && clients[0] === c) { net = 'Reconnecting…'; render() } });
-  c.on('error', () => {});
+  // keep the status message honest while nothing has been found
+  const chk = () => {
+    if (active || role !== 'player' || stopRetry) return;
+    const ok = okCount();
+    net = !ok ? (srv.every(s => s === 'fail') ? 'Can’t reach any game server from this network yet — still trying…' : 'Connecting to the game servers…')
+      : 'Reached ' + ok + ' of ' + BROKERS.length + ' game servers, but no room ' + code + ' on them yet.';
+    render(); retryT = setTimeout(chk, 2000);
+  };
+  retryT = setTimeout(chk, 4000);
+}
+function onPlayerMsg(c, t, p) {
+  if (!clients.includes(c) || (active && c !== active)) return;
+  if (t === T('state')) {
+    if (!p || !p.length) { if (active) { notice = 'The host closed this room.'; stopRetry = true; G = null; closeAll(); render() } return }
+    const d = dec(p); if (!d || !d.g || !Array.isArray(d.g.tiles) || !Array.isArray(d.g.roster)) return;
+    if (!active) {
+      active = c; clearTimeout(retryT);
+      clients.filter(x => x !== c).forEach(x => { try { x.end(true) } catch {} });
+      clients = [c]; hello(c);
+    }
+    if (!G || d.g.sid !== G.sid || d.g.v >= G.v) G = d.g;
+    net = 'live'; render();
+  } else if (t === T('to/' + me)) {
+    const d = dec(p); if (!d || d.t !== 'msg') return;
+    notice = d.m === 'full' ? 'Sorry, the room is full (20 players).' : d.m === 'kicked' ? 'The host removed you from this game.' : '';
+    if (d.m === 'kicked') { stopRetry = true; G = null; closeAll() }
+    render();
+  }
 }
 function leaveGame() {
-  if (role === 'player') { const c = clients[0]; try { c?.connected && c.publish(T('in'), enc({ t: 'leave', pid: me, key: myKey }), { qos: 1 }) } catch {} }
+  if (role === 'player') { try { active?.connected && active.publish(T('in'), enc({ t: 'leave', pid: me, key: myKey }), { qos: 1 }) } catch {} }
   if (role === 'host') { store.del('bb-host'); clients.forEach(c => { try { c.connected && c.publish(T('state'), '', { qos: 1, retain: true }) } catch {} }) }
-  stopRetry = true; clearTimeout(retryT); clearTimeout(hostTimer); clearTimeout(revealTimer);
-  const old = clients; clients = []; setTimeout(() => old.forEach(c => { try { c.end() } catch {} }), 500);
+  stopRetry = true; clearTimeout(retryT); clearTimeout(lostT); clearTimeout(hostTimer); clearTimeout(revealTimer);
+  const old = clients; clients = []; active = null; setTimeout(() => old.forEach(c => { try { c.end() } catch {} }), 500);
   role = 'home'; G = null; net = ''; history.replaceState(null, '', baseUrl()); render();
 }
 
 /* ---------- player actions ---------- */
 function act(type, data) {
   if (isHost()) return E[type]({ ...data, id: me });
-  const c = clients[0];
-  if (c?.connected) { try { c.publish(T('in'), enc({ t: type, pid: me, key: myKey, ...data }), { qos: 1 }) } catch {} }
+  if (active?.connected) { try { active.publish(T('in'), enc({ t: type, pid: me, key: myKey, ...data }), { qos: 1 }) } catch {} }
   else toast('Not connected — reconnecting…');
 }
 function buzz() {
@@ -648,6 +678,7 @@ function drawQr() {
   }
 }
 function render() {
+  if (isHost()) net = okCount() ? 'live' : 'Connecting to the game servers…';
   const s = $('status');
   s.className = 'chip' + (net === 'live' ? ' live' : '');
   s.textContent = role === 'home' ? 'Not connected' : net === 'live' ? (isHost() ? 'Hosting room ' + code : 'Connected · room ' + code) : net;
@@ -683,14 +714,16 @@ function renderRoom() {
   $('sideCode').textContent = $('bigCode').textContent = code;
   $('sideUrl').textContent = $('bigUrl').textContent = inviteUrl();
   $('roomState').textContent = net === 'live' ? 'open' : 'connecting…';
+  $('srvHost').textContent = srvLine() + (okCount() ? '' : ' — players can’t join until at least one shows ✓');
   const n = G.roster.filter(r => r.id !== me).length;
   $('lobbyCount').textContent = n ? n + (n === 1 ? ' player' : ' players') + ' joined' : 'Waiting for players…';
   $('startBtn').disabled = !G.roster.length;
 }
 function renderWait() {
   if ($('waitLobby').hidden) return;
+  $('srvWait').textContent = '';
   if (notice) { $('waitTitle').textContent = 'Can’t join'; $('waitText').textContent = notice; return }
-  if (net !== 'live') { $('waitTitle').textContent = 'Connecting…'; $('waitText').textContent = net + ' Make sure the host has the room open.'; return }
+  if (net !== 'live') { $('waitTitle').textContent = 'Connecting…'; $('waitText').textContent = net + ' Check the code matches the host’s screen, and that the host’s screen says “Hosting room ' + code + '”.'; $('srvWait').textContent = srvLine(); return }
   if (!G || !inR(me)) { $('waitTitle').textContent = 'Joining…'; $('waitText').textContent = 'Saying hello to the host.'; return }
   $('waitTitle').textContent = 'You’re in, ' + myName + '!'; $('waitText').textContent = 'Waiting for the host to start the game.';
 }
